@@ -89,6 +89,9 @@ type Configuration struct {
 	Device   *DeviceConfig
 	Routines []RoutineSpawner
 	Resolve  *ResolveConfig
+	DefGuard *DefGuardConfig
+
+	defguard *defguardSession
 }
 
 func parseString(section *ini.Section, keyName string) (string, error) {
@@ -556,6 +559,120 @@ func parseHTTPConfig(section *ini.Section) (RoutineSpawner, error) {
 	return config, nil
 }
 
+// parseMFAMethod maps a config method name to its MfaMethod value. Only the
+// code-based methods are supported: OIDC needs a browser flow, FIDO2/biometric
+// a security key/touch, and mobile-approve a phone — none of which a headless
+// proxy can complete.
+func parseMFAMethod(name string) (int, error) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "totp":
+		return MfaMethodTOTP, nil
+	case "email", "mail":
+		return MfaMethodEmail, nil
+	default:
+		return 0, errors.New("unsupported DefGuard MFA method `" + name + "` (supported: TOTP, EMAIL)")
+	}
+}
+
+func parseDefGuardConfig(section *ini.Section) (*DefGuardConfig, error) {
+	config := &DefGuardConfig{Method: MfaMethodTOTP, Contract: "auto"}
+
+	url, err := parseString(section, "URL")
+	if err != nil {
+		return nil, err
+	}
+	config.URL = strings.TrimSpace(url)
+	if config.URL == "" {
+		return nil, errors.New("DefGuard URL should not be empty")
+	}
+	if !strings.HasPrefix(config.URL, "https://") && !strings.HasPrefix(config.URL, "http://") {
+		return nil, errors.New("DefGuard URL should start with https:// or http://")
+	}
+
+	locationID, err := section.GetKey("LocationID")
+	if err != nil {
+		return nil, errors.New("DefGuard LocationID should not be empty")
+	}
+	config.LocationID, err = locationID.Int64()
+	if err != nil {
+		return nil, err
+	}
+	if config.LocationID <= 0 {
+		return nil, errors.New("DefGuard LocationID should be greater than zero")
+	}
+
+	if raw, err := parseString(section, "Method"); err == nil && strings.TrimSpace(raw) != "" {
+		method, err := parseMFAMethod(raw)
+		if err != nil {
+			return nil, err
+		}
+		config.Method = method
+	}
+
+	// Methods is the multi-step plan: one method per verification step.
+	if key, err := section.GetKey("Methods"); err == nil && strings.TrimSpace(key.String()) != "" {
+		for _, name := range strings.Split(parseEnvRef(key.String()), ",") {
+			method, err := parseMFAMethod(name)
+			if err != nil {
+				return nil, err
+			}
+			config.Methods = append(config.Methods, method)
+		}
+	}
+
+	if raw, err := parseString(section, "Contract"); err == nil && strings.TrimSpace(raw) != "" {
+		switch contract := strings.ToLower(strings.TrimSpace(raw)); contract {
+		case "auto", "legacy", "multistep", "multi-step":
+			if contract == "multi-step" {
+				contract = "multistep"
+			}
+			config.Contract = contract
+		default:
+			return nil, errors.New("DefGuard Contract should be one of: auto, legacy, multistep")
+		}
+	}
+
+	if raw, _ := parseString(section, "TotpSecret"); strings.TrimSpace(raw) != "" {
+		config.TotpSecret = raw
+		if _, err := decodeTOTPSecret(raw); err != nil {
+			return nil, err
+		}
+	}
+
+	if raw, _ := parseString(section, "Code"); strings.TrimSpace(raw) != "" {
+		config.Code = raw
+	}
+
+	config.InsecureSkipVerify, err = parseBoolKey(section, "InsecureSkipVerify")
+	if err != nil {
+		return nil, err
+	}
+
+	if key, err := section.GetKey("ReauthInterval"); err == nil {
+		value, err := key.Int()
+		if err != nil {
+			return nil, err
+		}
+		if value < 0 {
+			return nil, errors.New("DefGuard ReauthInterval should not be negative")
+		}
+		config.ReauthInterval = value
+	}
+
+	return config, nil
+}
+
+// parseEnvRef expands a leading $VAR reference like parseString does, for
+// values (Methods) that are parsed as comma-separated lists.
+func parseEnvRef(value string) string {
+	if strings.HasPrefix(value, "$") && !strings.HasPrefix(value, "$$") {
+		if expanded, ok := os.LookupEnv(strings.TrimPrefix(value, "$")); ok {
+			return expanded
+		}
+	}
+	return strings.Replace(value, "$$", "$", 1)
+}
+
 func parseResolveConfig(section *ini.Section) (*ResolveConfig, error) {
 	config := &ResolveConfig{}
 
@@ -708,9 +825,18 @@ func ParseConfig(path string) (*Configuration, error) {
 		return nil, err
 	}
 
+	var defguard *DefGuardConfig
+	if defguardSection, err := cfg.GetSection("DefGuard"); err == nil {
+		defguard, err = parseDefGuardConfig(defguardSection)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &Configuration{
 		Device:   device,
 		Routines: routinesSpawners,
 		Resolve:  resolve,
+		DefGuard: defguard,
 	}, nil
 }

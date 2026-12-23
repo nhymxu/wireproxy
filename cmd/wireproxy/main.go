@@ -250,6 +250,17 @@ func main() {
 		return
 	}
 
+	// DefGuard MFA runs before lockNetwork/lock("ready"): the exchange is an
+	// HTTPS connection to the Edge that the landlock network rules below
+	// would otherwise deny, and an interactive code prompt needs the real
+	// stdin. In daemon mode this happens in the foreground parent, so the
+	// (daemonized) child inherits the issued preshared key.
+	if conf.DefGuard != nil {
+		if err := wireproxy.ApplyDefGuardMFA(conf, wireproxy.DefGuardOptions{}); err != nil {
+			log.Fatal(err)
+		}
+	}
+
 	lockNetwork(conf.Routines, info)
 
 	if isDaemonProcess {
@@ -283,6 +294,8 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+
+	conf.StartDefGuardReauth(tun)
 
 	for _, spawner := range conf.Routines {
 		go spawner.SpawnRoutine(tun)

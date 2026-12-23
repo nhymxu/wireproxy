@@ -1,0 +1,62 @@
+digraph defguard_mfa_startup {
+  graph [rankdir=TB, bgcolor="white", pad=0.3, nodesep=0.45, ranksep=0.55]
+  node [shape=box, style="rounded,filled", fillcolor="#eef3fb", color="#37557e", fontname="Helvetica", fontsize=11, margin="0.12,0.08"]
+  edge [fontname="Helvetica", fontsize=10, color="#37557e"]
+  start [label="wireproxy -c wireproxy.conf", shape=ellipse, fillcolor="#dce9f7"]
+  cfg [label="Parse config\n[Interface] [Peer] [DefGuard]"]
+  d1 [label="Configtest (-n)?", shape=diamond, fillcolor="#fff3d6"]
+  ok [label="Config OK — exit\n(no network, no prompt)", fillcolor="#e3f4e3"]
+  d2 [label="[DefGuard] present?", shape=diamond, fillcolor="#fff3d6"]
+  pub [label="Derive device pubkey\nCurve25519(PrivateKey) → base64"]
+  mstart [label="POST {Edge}/api/v1/mfa-flow/start\n{location_id, pubkey, selected_methods}"]
+  d404 [label="HTTP 404?\n(pre-2.2 Edge)", shape=diamond, fillcolor="#fff3d6"]
+  lstart [label="POST {Edge}/api/v1/client-mfa/start\n{location_id, pubkey, method}"]
+  token [label="token (+ step_attempt_id)"]
+  subgraph cluster_code {
+    label="Get the OTP code — first match wins"
+    style="rounded,filled"; fillcolor="#f7f7f7"; color="#888888"
+    dsrc [label="Code source?", shape=diamond, fillcolor="#fff3d6"]
+    gen [label="TotpSecret set?\nGenerate TOTP locally\n(SHA-1, 30s window, 6 digits)"]
+    stat [label="Code set?\nUse static value\n($ENV_VAR allowed)"]
+    prompt [label="Otherwise: interactive prompt\nstderr: \"DefGuard TOTP MFA code: \"\nstdin: read one line, trim", fillcolor="#ffe3e3"]
+  }
+  fin [label="POST .../step-finish (or /client-mfa/finish)\n{token, step_attempt_id, submission:{code}}"]
+  dok [label="Code accepted?", shape=diamond, fillcolor="#fff3d6"]
+  dav [label="Advanced to\nnext step?", shape=diamond, fillcolor="#fff3d6"]
+  sstart [label="POST .../step-start {token, method}\n→ next step_attempt_id"]
+  fail [label="log.Fatal — exit\n(interactive: up to 3 tries,\nserver kills session after 5)", fillcolor="#f8d7d7"]
+  psk [label="preshared_key returned\nbase64 → hex, set Peers[0].PreSharedKey"]
+  lock [label="lockNetwork() + landlock \"ready\"\n(Edge HTTPS no longer allowed)"]
+  wg [label="StartWireguard: device.Up()\nGateway now authorizes peer → handshake"]
+  dre [label="ReauthInterval > 0?", shape=diamond, fillcolor="#fff3d6"]
+  run [label="Tunnel runs\n(session kept alive by ~2-min rekeys)", shape=ellipse, fillcolor="#dce9f7"]
+  reauth [label="Timer: repeat exchange above\nIpcSet fresh preshared_key (hot-swap)"]
+
+  start -> cfg -> d1
+  d1 -> ok [label="yes"]
+  d1 -> d2 [label="no"]
+  d2 -> wg [label="no\n(normal start)"]
+  d2 -> pub [label="yes"]
+  pub -> mstart -> d404
+  d404 -> lstart [label="yes"]
+  d404 -> token [label="no"]
+  lstart -> token
+  token -> dsrc
+  dsrc -> gen [label="TotpSecret"]
+  dsrc -> stat [label="Code"]
+  dsrc -> prompt [label="neither\n(typical laptop run)"]
+  gen -> fin
+  stat -> fin
+  prompt -> fin
+  fin -> dok
+  dok -> fail [label="no,\nretries exhausted"]
+  dok -> prompt [label="no, interactive\nget code again", style=dashed]
+  dok -> psk [label="yes: Completed"]
+  dok -> dav [label="yes: Advanced"]
+  dav -> sstart [label="multi-step"]
+  sstart -> dsrc
+  psk -> lock -> wg -> dre
+  dre -> run [label="no (=0, default)"]
+  dre -> reauth [label="yes"]
+  reauth -> run
+}

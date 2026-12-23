@@ -179,6 +179,69 @@ BindAddress = 0.0.0.0:443
 #LogDomains = true
 ```
 
+# DefGuard with MFA
+
+DefGuard locations with MFA enabled do not authorize a peer on the gateway
+until the client proves a second factor: the client completes an MFA exchange
+with the DefGuard Edge proxy over HTTPS, receives a short-lived pre-shared
+key, and only then can the WireGuard handshake succeed. Stock WireGuard
+clients therefore cannot connect to such locations with a static config alone.
+
+wireproxy implements that exchange. Add a `[DefGuard]` section alongside your
+normal `[Interface]`/`[Peer]` config (the device must already be enrolled in
+DefGuard, so take the address/endpoint/gateway public key from the DefGuard
+web UI or desktop client as usual):
+
+```ini
+[Interface]
+Address = 10.200.200.2/32
+PrivateKey = ...
+
+[Peer]
+PublicKey = ...        # DefGuard gateway public key
+Endpoint = vpn.example.com:51820
+# No PresharedKey: the MFA-issued key replaces it at startup.
+
+[DefGuard]
+URL = https://vpn.example.com   # Edge proxy URL
+LocationID = 1                  # DefGuard network/location ID
+Method = TOTP                   # TOTP or EMAIL (single-step locations)
+#TotpSecret = $DEFGUARD_TOTP_SECRET   # generate TOTP codes automatically
+#Contract = auto                 # auto | legacy | multistep
+#Methods = TOTP,EMAIL            # multi-step plan (DefGuard >= 2.2), one per step
+#ReauthInterval = 0              # seconds; >0 re-runs MFA and hot-swaps the PSK
+
+[Socks5]
+BindAddress = 127.0.0.1:25344
+```
+
+Behaviour:
+
+- At startup, before the tunnel comes up, wireproxy POSTs to
+  `/api/v1/client-mfa/start` (legacy) or `/api/v1/mfa-flow/start` +
+  `/step-finish` (multi-step, `Contract = auto` tries this first and falls
+  back to legacy on 404) with the location ID and the public key derived from
+  `[Interface] PrivateKey`, submits the code, and installs the returned
+  pre-shared key on the first peer. `-n` (configtest) only validates the
+  config; it does not contact the Edge.
+- The code comes from, in order: `TotpSecret` (TOTP method only, generated
+  locally — best for daemon/systemd use), a static `Code` value (both support
+  `$ENV_VAR` references), or an interactive prompt on stdin. With
+  `Method = EMAIL` the code is e-mailed by DefGuard after start; type it at
+  the prompt. Don't combine the prompt with `[STDIOTunnel]`, which owns stdin.
+- `ReauthInterval` periodically repeats the exchange and installs the fresh
+  PSK on the running tunnel. Note that on Linux the landlock network lockdown
+  applied at startup may block the re-authentication HTTPS connection (the
+  initial exchange always runs before lockdown); headless re-auth therefore
+  works best on macOS/other platforms, or leave it at `0` and rely on the
+  gateway session staying alive while handshakes succeed (WireGuard rekeys
+  every ~2 minutes), restarting wireproxy to re-authenticate.
+- Only code-based methods (TOTP, email) are supported. OIDC, FIDO2/biometric
+  and mobile-approve flows need a browser, security key or phone and remain
+  available through the official DefGuard client.
+- `InsecureSkipVerify = true` disables TLS verification of the Edge endpoint
+  (e.g. private-CA instances); prefer a proper certificate.
+
 Alternatively, if you already have a wireguard config, you can import it in the
 wireproxy config file like this:
 
